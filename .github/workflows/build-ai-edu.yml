@@ -1,1 +1,122 @@
+name: Build AI EDU SMART V1.0
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Fetch pinned XiaoZhi board source
+        uses: actions/checkout@v4
+        with:
+          repository: Vitalymt/xiaozhi-esp32
+          ref: f1ea3913ab02c521d340fdd1c3b91e7fbada8006
+          path: upstream
+          persist-credentials: false
+          submodules: recursive
+      - name: Apply board customization and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/edu-patch
+          cat > /tmp/edu-patch/study_light.h <<'EDU_HEADER'
+          #pragma once
+          #include <driver/gpio.h>
+          #include <esp_err.h>
+          #include "mcp_server.h"
+
+          namespace edu_smart {
+          constexpr gpio_num_t kLight = GPIO_NUM_41;
+          constexpr gpio_num_t kAmp = GPIO_NUM_17;
+          constexpr int kOn = 1; // active-high 3.3 V driver only
+          constexpr int kOff = 0;
+
+          inline void EnableSpeaker() {
+              ESP_ERROR_CHECK(gpio_set_level(kAmp, 1));
+              ESP_ERROR_CHECK(gpio_set_direction(kAmp, GPIO_MODE_OUTPUT));
+              ESP_ERROR_CHECK(gpio_set_level(kAmp, 1));
+          }
+
+          inline ToolResult SetLight(int level) {
+              const auto err = gpio_set_level(kLight, level);
+              if (err != ESP_OK) return std::unexpected(std::string(esp_err_to_name(err)));
+              if (gpio_get_level(kLight) != level) {
+                  return std::unexpected(std::string("GPIO output verification failed"));
+              }
+              return ReturnValue{true};
+          }
+
+          inline void InitLight() {
+              ESP_ERROR_CHECK(gpio_set_level(kLight, kOff));
+              gpio_config_t cfg{};
+              cfg.pin_bit_mask = 1ULL << kLight;
+              cfg.mode = GPIO_MODE_INPUT_OUTPUT;
+              cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+              cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+              cfg.intr_type = GPIO_INTR_DISABLE;
+              ESP_ERROR_CHECK(gpio_config(&cfg));
+              ESP_ERROR_CHECK(gpio_set_level(kLight, kOff));
+              auto& mcp = McpServer::GetInstance();
+              mcp.AddTool("self.study_light.turn_on",
+                  "Turn on the study light (bat den hoc). Only on explicit user request.",
+                  PropertyList{}, [](const PropertyList&) -> ToolResult { return SetLight(kOn); });
+              mcp.AddTool("self.study_light.turn_off",
+                  "Turn off the study light (tat den hoc). Only on explicit user request.",
+                  PropertyList{}, [](const PropertyList&) -> ToolResult { return SetLight(kOff); });
+              mcp.AddTool("self.study_light.get_status",
+                  "Read the study light GPIO command state, not physical lamp feedback.",
+                  PropertyList{}, [](const PropertyList&) -> ToolResult {
+                      return ReturnValue{std::string(gpio_get_level(kLight) == kOn ? "ON" : "OFF")};
+                  });
+          }
+          } // namespace edu_smart
+          EDU_HEADER
+          cat > /tmp/edu-patch/patch_board.py <<'EDU_PATCH'
+          """Apply the no-display + lamp patch to the pinned upstream checkout."""
+          import sys
+          from pathlib import Path
+
+
+          def patch(text):
+              include = '#include "power_save_timer.h"'
+              before = '        InitializePowerSaveTimer();\n        InitializeDisplayI2c();\n        InitializeDisplay();\n        InitializeButtons();'
+              after = ('        display_ = new NoDisplay();\n'
+                       '        edu_smart::InitLight();\n'
+                       '        edu_smart::EnableSpeaker();\n'
+                       '        InitializePowerSaveTimer();\n'
+                       '        InitializeButtons();')
+              if text.count(include) != 1 or text.count(before) != 1:
+                  raise ValueError('Unexpected board source; refuse to patch an unknown revision')
+              return text.replace(include, include + '\n#include "study_light.h"', 1).replace(before, after, 1)
+
+
+          if __name__ == '__main__':
+              root = Path(sys.argv[1])
+              board = root / 'main/boards/sparkleiot/xh-s3e-ai'
+              source = board / 'xh_s3e_ai.cc'
+              patched = patch(source.read_text(encoding='utf-8'))
+              header = Path(__file__).with_name('study_light.h').read_text(encoding='utf-8')
+              (board / 'study_light.h').write_text(header, encoding='utf-8')
+              source.write_text(patched, encoding='utf-8')
+              print('Patched XH-S3E-AI: no display, GPIO41 light, GPIO17 amplifier')
+          EDU_PATCH
+          python /tmp/edu-patch/patch_board.py "$PWD/upstream"
+          cd upstream
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py sparkleiot/xh-s3e-ai --name xh-s3e-ai-ssd1306 --language en-US --wake-word hiesp
+          mkdir -p ../output
+          cp build/merged-binary.bin ../output/AI_EDU_SMART_V1_0.bin
+          git rev-parse HEAD > ../output/upstream-commit.txt
+          cd ../output
+          sha256sum AI_EDU_SMART_V1_0.bin > SHA256SUMS.txt
+      - name: Downloadable merged firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI_EDU_SMART_V1_0
+          path: output/
+          if-no-files-found: error
 
